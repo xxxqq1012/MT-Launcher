@@ -19651,6 +19651,7 @@ function d() {
 function K({ quiet: T = !1 } = {}) {
   try {
     const E = PO(a.input.value, PT())
+    window.__sfHistoryCommit && window.__sfHistoryCommit(a.input.value, E)
     return ((a.output.value = E), d(), T || W('格式化完成', 'success'), !0)
   } catch (E) {
     return (

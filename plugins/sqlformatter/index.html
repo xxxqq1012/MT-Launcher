@@ -1084,6 +1084,72 @@
         color: var(--accent);
         background: color-mix(in srgb, var(--accent) 16%, transparent);
       }
+      /* ===== 格式化历史记录 ===== */
+      .hist-list {
+        max-height: 30vh;
+        overflow: auto;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        margin-top: 8px;
+      }
+      .hist-archive-list {
+        max-height: 34vh;
+      }
+      .hist-row {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 7px 10px;
+        border-bottom: 1px solid var(--line);
+      }
+      .hist-row:last-child {
+        border-bottom: none;
+      }
+      .hist-main {
+        flex: 1 1 auto;
+        min-width: 0;
+        cursor: pointer;
+      }
+      .hist-meta {
+        display: flex;
+        gap: 10px;
+        align-items: baseline;
+        font-size: 11px;
+        color: var(--muted);
+        margin-bottom: 2px;
+      }
+      .hist-preview {
+        font-family: var(--mono, ui-monospace, Consolas, 'Courier New', monospace);
+        font-size: 12px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .hist-main:hover .hist-preview {
+        color: var(--accent);
+      }
+      .hist-empty {
+        padding: 14px 12px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .hist-archive-bar {
+        margin-top: 2px;
+      }
+      .hist-actions {
+        display: flex;
+        gap: 6px;
+        flex: 0 0 auto;
+      }
+      .hist-actions .button {
+        padding: 2px 9px;
+        font-size: 12px;
+      }
+      .hist-count {
+        font-size: 12px;
+        color: var(--muted);
+        white-space: nowrap;
+      }
     </style>
   </head>
   <body>
@@ -1176,6 +1242,14 @@
             title="SQL 编辑器配色：浅色 / 深色两套，按 token 分类取色"
           >
             配色
+          </button>
+          <button
+            id="historyButton"
+            class="button ghost"
+            type="button"
+            title="历史记录：最新 10 条格式化数据，更早已归档（可查询 / 删除）"
+          >
+            历史
           </button>
           <button id="findButton" class="button ghost" type="button" title="查找替换（Ctrl + F）">
             查找
@@ -1658,6 +1732,48 @@
       </div>
     </div>
 
+    <!-- 格式化历史记录：最新 10 条常驻展示，更早自动归档；归档支持搜索与删除 -->
+    <div id="historyModal" class="modal-overlay" hidden>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-label="格式化历史记录">
+        <div class="modal-head">
+          <h2>格式化历史记录</h2>
+          <button
+            id="historyModalCloseButton"
+            class="modal-close"
+            type="button"
+            title="关闭"
+            aria-label="关闭"
+          >
+            ✕
+          </button>
+        </div>
+        <div class="config-section">
+          <h3>最近记录（最新 10 条）</h3>
+          <span class="hint"
+            >每次格式化成功后自动保存：自动格式化会在停止输入约 2
+            秒后合并记录一条，点「格式化」立即记录。「填入」会把原始 SQL
+            放回编辑器并重新格式化，同时把它移到最新。</span
+          >
+          <div class="hist-list" id="historyRecentRows"></div>
+        </div>
+        <div class="config-section">
+          <h3>归档记录</h3>
+          <div class="row hist-archive-bar">
+            <input
+              id="historyArchiveQuery"
+              type="text"
+              placeholder="搜索归档 SQL：按原始 SQL 或格式化结果的关键字过滤"
+              spellcheck="false"
+              autocomplete="off"
+            />
+            <span id="historyArchiveCount" class="hist-count"></span>
+          </div>
+          <div class="hist-list hist-archive-list" id="historyArchiveRows"></div>
+        </div>
+        <span id="historyStatus" class="hint"></span>
+      </div>
+    </div>
+
     <script>
       ;(() => {
         const $ = (id) => document.getElementById(id)
@@ -2094,6 +2210,7 @@
           modal.hidden = false
           if (id === 'engineModal') loadEngineView()
           if (id === 'configModal') loadConfigView()
+          if (id === 'historyModal') renderHistoryView()
         }
 
         function closeModal(id) {
@@ -3996,6 +4113,7 @@
         loadTokenColors()
         initTheme()
         bindColorUi()
+        bindHistoryUi()
         buildRuleCheckboxes()
         buildRuleParams()
         bindButtons()
@@ -4149,6 +4267,299 @@
           window.addEventListener('resize', restoreBoth)
         })()
         /* 3.2.48：把代码视图要用的内部工具交给 assets/codeview.js（外部脚本在本文件之后加载） */
+        /* ================= 格式化历史记录 ================= */
+        // 存储复用 mt-settings.json（升级时随设置一起保留，无需改宿主保留清单）
+        const HISTORY_KEY = 'sqlHistory'
+        const HISTORY_RECENT = 10 // 「最近记录」展示条数
+        const HISTORY_MAX = 210 // 总上限 = 10 条最近 + 200 条归档，超出丢最旧
+        const HISTORY_COMMIT_DELAY = 2000 // 自动随打随格式化的合并静默期
+        const HISTORY_FIELD_CAP = 20000 // 单条 SQL 超长截断，防止 settings 文件膨胀
+        let histCommitTimer = null
+        let histPending = null
+        let histArchiveQuery = ''
+
+        function readHistoryList() {
+          try {
+            const b = window.sqlFormatterBridge
+            const s = b && typeof b.readSettings === 'function' ? b.readSettings() : null
+            const v = s ? s[HISTORY_KEY] : null
+            if (Array.isArray(v)) {
+              return v.filter(function (e) {
+                return (
+                  e && typeof e.i === 'string' && typeof e.o === 'string' && typeof e.t === 'number'
+                )
+              })
+            }
+          } catch (e) {}
+          return []
+        }
+
+        function writeHistoryList(list) {
+          try {
+            const b = window.sqlFormatterBridge
+            if (!b || typeof b.writeSettings !== 'function') return false
+            const settings = b.readSettings() || {}
+            settings[HISTORY_KEY] = list
+            return !!b.writeSettings(settings)
+          } catch (e) {
+            return false
+          }
+        }
+
+        // bundle 里每次格式化成功（K()）都会调用 window.__sfHistoryCommit(input, output)。
+        // 输入过程中自动格式化会高频触发，这里延迟合并：停止触发 2 秒后只落最终稳定的一条。
+        window.__sfHistoryCommit = function (input, output) {
+          if (typeof input !== 'string' || typeof output !== 'string') return
+          if (!input.trim() || !output.trim()) return
+          histPending = {
+            i: input.slice(0, HISTORY_FIELD_CAP),
+            o: output.slice(0, HISTORY_FIELD_CAP)
+          }
+          if (histCommitTimer) clearTimeout(histCommitTimer)
+          histCommitTimer = setTimeout(commitHistoryEntry, HISTORY_COMMIT_DELAY)
+        }
+
+        function commitHistoryEntry() {
+          histCommitTimer = null
+          const entry = histPending
+          histPending = null
+          if (!entry) return
+          const list = readHistoryList()
+          const top = list[0]
+          if (top && top.i === entry.i && top.o === entry.o) return // 完全相同：不重复记录
+          if (top && top.i === entry.i) {
+            // 同一段 SQL 重新格式化（规则变化等）：原地更新顶部，不新增
+            top.o = entry.o
+            top.t = Date.now()
+          } else {
+            list.unshift({ t: Date.now(), i: entry.i, o: entry.o })
+          }
+          if (list.length > HISTORY_MAX) list.length = HISTORY_MAX
+          if (!writeHistoryList(list)) return
+          const modal = $('historyModal')
+          if (modal && !modal.hidden) renderHistoryView()
+        }
+
+        function fmtHistTime(ms) {
+          const d = new Date(ms)
+          const p = function (n) {
+            return n < 10 ? '0' + n : String(n)
+          }
+          return (
+            d.getFullYear() +
+            '-' +
+            p(d.getMonth() + 1) +
+            '-' +
+            p(d.getDate()) +
+            ' ' +
+            p(d.getHours()) +
+            ':' +
+            p(d.getMinutes()) +
+            ':' +
+            p(d.getSeconds())
+          )
+        }
+
+        function histPreview(sql) {
+          const first = (sql.split(/\r?\n/, 1)[0] || '').replace(/\s+/g, ' ').trim()
+          return first.length > 160 ? first.slice(0, 160) + '…' : first
+        }
+
+        function buildHistRow(entry, idx, archived) {
+          const row = document.createElement('div')
+          row.className = 'hist-row'
+
+          const main = document.createElement('div')
+          main.className = 'hist-main'
+          main.title = '点击填入编辑器并重新格式化'
+          const meta = document.createElement('div')
+          meta.className = 'hist-meta'
+          const time = document.createElement('span')
+          time.textContent = (archived ? '归档 · ' : '') + fmtHistTime(entry.t)
+          const size = document.createElement('span')
+          size.textContent = entry.i.length + ' 字符'
+          meta.appendChild(time)
+          meta.appendChild(size)
+          const prev = document.createElement('div')
+          prev.className = 'hist-preview'
+          prev.textContent = histPreview(entry.i)
+          main.appendChild(meta)
+          main.appendChild(prev)
+          main.addEventListener('click', function () {
+            fillHistoryEntry(idx)
+          })
+          row.appendChild(main)
+
+          const actions = document.createElement('div')
+          actions.className = 'hist-actions'
+          const mk = function (label, title, handler) {
+            const btn = document.createElement('button')
+            btn.className = 'button ghost'
+            btn.type = 'button'
+            btn.textContent = label
+            btn.title = title
+            btn.addEventListener('click', handler)
+            return btn
+          }
+          actions.appendChild(
+            mk('填入', '把原始 SQL 放回编辑器并重新格式化', function () {
+              fillHistoryEntry(idx)
+            })
+          )
+          actions.appendChild(
+            mk('复制', '复制格式化结果', function () {
+              copyHistoryEntry(idx)
+            })
+          )
+          actions.appendChild(
+            mk('删除', '删除这条历史记录', function () {
+              deleteHistoryEntry(idx)
+            })
+          )
+          row.appendChild(actions)
+          return row
+        }
+
+        function renderHistoryView() {
+          const list = readHistoryList()
+
+          const recentBox = $('historyRecentRows')
+          recentBox.innerHTML = ''
+          if (!list.length) {
+            const empty = document.createElement('div')
+            empty.className = 'hist-empty'
+            empty.textContent = '暂无记录：格式化一次 SQL 后这里会自动出现。'
+            recentBox.appendChild(empty)
+          } else {
+            const recent = list.slice(0, HISTORY_RECENT)
+            for (let i = 0; i < recent.length; i++) {
+              recentBox.appendChild(buildHistRow(recent[i], i, false))
+            }
+          }
+
+          const archived = list.slice(HISTORY_RECENT)
+          const archBox = $('historyArchiveRows')
+          archBox.innerHTML = ''
+          const q = histArchiveQuery.trim().toLowerCase()
+          const matched = []
+          for (let i = 0; i < archived.length; i++) {
+            if (!q || (archived[i].i + ' ' + archived[i].o).toLowerCase().indexOf(q) >= 0) {
+              matched.push({ e: archived[i], idx: i + HISTORY_RECENT })
+            }
+          }
+          const countEl = $('historyArchiveCount')
+          if (!archived.length) {
+            const empty = document.createElement('div')
+            empty.className = 'hist-empty'
+            empty.textContent = '暂无归档：最近记录超过 10 条后，更早的会自动归档到这里。'
+            archBox.appendChild(empty)
+            countEl.textContent = ''
+          } else {
+            // 搜索结果最多渲染 200 行，避免极端情况下卡顿
+            const cap = matched.length > 200 ? 200 : matched.length
+            for (let i = 0; i < cap; i++) {
+              archBox.appendChild(buildHistRow(matched[i].e, matched[i].idx, true))
+            }
+            if (!matched.length) {
+              const empty = document.createElement('div')
+              empty.className = 'hist-empty'
+              empty.textContent = '没有匹配的归档记录。'
+              archBox.appendChild(empty)
+            }
+            countEl.textContent = q
+              ? matched.length + ' / ' + archived.length + ' 条'
+              : archived.length + ' 条'
+          }
+        }
+
+        function fillHistoryEntry(idx) {
+          const list = readHistoryList()
+          const e = list[idx]
+          if (!e) return
+          // 先把这条移到顶部并刷新时间（「填入」视为一次新的使用），再触发格式化；
+          // 若规则变了产出不同结果，提交钩子会原地更新顶部，不会产生重复条目
+          list.splice(idx, 1)
+          list.unshift({ t: Date.now(), i: e.i, o: e.o })
+          writeHistoryList(list)
+          closeModal('historyModal')
+          const ita = $('inputSql')
+          ita.value = e.i
+          ita.focus()
+          $('formatButton').click()
+        }
+
+        function copyHistoryEntry(idx) {
+          const e = readHistoryList()[idx]
+          if (!e) return
+          const b = window.sqlFormatterBridge
+          try {
+            if (b && typeof b.writeClipboardText === 'function' && b.writeClipboardText(e.o)) {
+              setStatus($('historyStatus'), '已复制格式化结果', true)
+              return
+            }
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard
+                .writeText(e.o)
+                .then(function () {
+                  setStatus($('historyStatus'), '已复制格式化结果', true)
+                })
+                .catch(function (err) {
+                  setStatus(
+                    $('historyStatus'),
+                    '复制失败：' + ((err && err.message) || '请重试'),
+                    false
+                  )
+                })
+              return
+            }
+            setStatus($('historyStatus'), '当前环境不支持剪贴板 API', false)
+          } catch (err) {
+            setStatus(
+              $('historyStatus'),
+              '复制失败：' + ((err && err.message) || '未知原因'),
+              false
+            )
+          }
+        }
+
+        function deleteHistoryEntry(idx) {
+          const list = readHistoryList()
+          if (idx < 0 || idx >= list.length) return
+          list.splice(idx, 1)
+          if (!writeHistoryList(list)) {
+            setStatus($('historyStatus'), '删除失败', false)
+            return
+          }
+          setStatus($('historyStatus'), '已删除 1 条记录', true)
+          renderHistoryView()
+        }
+
+        function bindHistoryUi() {
+          const btn = $('historyButton')
+          if (btn)
+            btn.addEventListener('click', function () {
+              openModal('historyModal')
+            })
+          const closeBtn = $('historyModalCloseButton')
+          if (closeBtn)
+            closeBtn.addEventListener('click', function () {
+              closeModal('historyModal')
+            })
+          const modal = $('historyModal')
+          if (modal) {
+            modal.addEventListener('click', function (e) {
+              if (e.target === modal) closeModal('historyModal')
+            })
+          }
+          const q = $('historyArchiveQuery')
+          if (q) {
+            q.addEventListener('input', function () {
+              histArchiveQuery = q.value
+              renderHistoryView()
+            })
+          }
+        }
+
         window.__sfCore = {
           $: $,
           highlightSql: highlightSql,

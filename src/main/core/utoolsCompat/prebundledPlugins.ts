@@ -198,13 +198,61 @@ function syncUnpackedTree(src: string, dest: string): boolean {
 
 /**
  * 同步单个 ASAR 实体的归档与侧车（发行包即权威，用户运行时配置保留）。
- * @returns 是否发生了归档替换
+ * 侧车目录整体对齐发行包：除归档变化外，还以侧车 stamp 判断是否残留旧文件
+ * （历史版本曾把新运行时合并进旧 `jre/`，导致 JDK 启动报 lib/ext 不支持）。
+ * @returns 是否发生了归档替换或侧车变更
  */
+const SIDECAR_STAMP = '.prebundled-stamp'
+
+/**
+ * 列出目录内全部相对路径（小写、正斜杠），用于侧车结构与发行包做集合比对。
+ */
+function listRelativeFiles(dir: string): string[] {
+  const out: string[] = []
+  const walk = (current: string): void => {
+    for (const name of physicalFs.readdirSync(current)) {
+      const p = path.join(current, name)
+      const st = physicalFs.statSync(p)
+      if (st.isDirectory()) walk(p)
+      else out.push(path.relative(dir, p).split(path.sep).join('/').toLowerCase())
+    }
+  }
+  if (physicalFs.existsSync(dir)) walk(dir)
+  return out
+}
+
+/**
+ * 侧车目录是否与发行包一致（只看文件集合，不看内容哈希）。
+ * 用于识别「stamp 一致但目录里混进了历史运行时文件」的情况：
+ * 早期版本会合并旧 `jre/`，JDK 9+ 见到 `lib/ext` 会拒绝启动，必须强制重建。
+ */
+function sidecarAlignedWithSource(src: string, dest: string): boolean {
+  if (!physicalFs.existsSync(dest)) return false
+  // 两侧必须用同一口径过滤：发行包自身也可能带 sqlFormat.cfg 这类运行时配置，
+  // 只在目标侧排除会让集合永远对不上，导致每次启动都强制重建整个侧车。
+  const keepRuntimeFile = (rel: string): boolean => {
+    const base = rel.split('/').pop() || ''
+    return !PRESERVED_RUNTIME_FILES.has(base) && base !== SIDECAR_STAMP
+  }
+  const srcFiles = listRelativeFiles(src).filter(keepRuntimeFile)
+  const destFiles = listRelativeFiles(dest).filter(keepRuntimeFile)
+  if (destFiles.length !== srcFiles.length) return false
+  const srcSet = new Set(srcFiles)
+  return destFiles.every((rel) => srcSet.has(rel))
+}
+
 function syncAsarEntity(srcEntity: string, destEntity: string): boolean {
   if (!physicalFs.existsSync(destEntity)) return false
+  let srcHash = ''
+  try {
+    srcHash = fileHash(srcEntity)
+  } catch (error) {
+    console.warn('[Prebundled] asar 源读取失败:', path.basename(srcEntity), error)
+    return false
+  }
   let changed = false
   try {
-    if (fileHash(srcEntity) !== fileHash(destEntity)) {
+    if (srcHash !== fileHash(destEntity)) {
       physicalFs.copyFileSync(srcEntity, destEntity)
       changed = true
     }
@@ -212,10 +260,29 @@ function syncAsarEntity(srcEntity: string, destEntity: string): boolean {
     console.warn('[Prebundled] asar 实体写入失败:', path.basename(destEntity), error)
     return false
   }
-  if (changed) {
-    const srcUnpacked = `${srcEntity}.unpacked`
-    if (physicalFs.existsSync(srcUnpacked)) {
-      syncUnpackedTree(srcUnpacked, `${destEntity}.unpacked`)
+  const srcUnpacked = `${srcEntity}.unpacked`
+  if (physicalFs.existsSync(srcUnpacked)) {
+    const destUnpacked = `${destEntity}.unpacked`
+    const stampPath = path.join(destUnpacked, SIDECAR_STAMP)
+    let stamp = ''
+    try {
+      stamp = physicalFs.readFileSync(stampPath, 'utf8').trim()
+    } catch {
+      stamp = ''
+    }
+    const aligned = sidecarAlignedWithSource(srcUnpacked, destUnpacked)
+    if (changed || stamp !== srcHash || !aligned) {
+      if (!aligned) {
+        console.warn('[Prebundled] 侧车与发行包不一致，强制重建:', path.basename(destUnpacked))
+      }
+      syncUnpackedTree(srcUnpacked, destUnpacked)
+      try {
+        physicalFs.mkdirSync(destUnpacked, { recursive: true })
+        physicalFs.writeFileSync(stampPath, srcHash)
+      } catch (error) {
+        console.warn('[Prebundled] 侧车 stamp 写入失败:', path.basename(destUnpacked), error)
+      }
+      changed = true
     }
   }
   return changed
@@ -360,7 +427,17 @@ export async function adoptPrebundledPlugins(pluginsAPI: PluginsAPI): Promise<vo
         physicalFs.copyFileSync(srcEntity, destEntity)
         const srcUnpacked = `${srcEntity}.unpacked`
         if (physicalFs.existsSync(srcUnpacked)) {
+          // 整体替换侧车目录：直接 cpSync 会与旧运行时合并，残留文件会让新 JRE 启动失败。
+          physicalFs.rmSync(`${destEntity}.unpacked`, { recursive: true, force: true })
           physicalFs.cpSync(srcUnpacked, `${destEntity}.unpacked`, { recursive: true })
+          try {
+            physicalFs.writeFileSync(
+              path.join(`${destEntity}.unpacked`, SIDECAR_STAMP),
+              fileHash(srcEntity)
+            )
+          } catch (error) {
+            console.warn('[Prebundled] 侧车 stamp 写入失败:', path.basename(destEntity), error)
+          }
         }
       } else {
         physicalFs.cpSync(srcEntity, destEntity, { recursive: true })

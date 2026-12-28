@@ -10,13 +10,19 @@ if (process.platform === 'win32') {
   app.setAppUserModelId('com.mtlauncher.app')
 
   // 在 app ready 前禁用透明 HWND 扩展，避免原生窗口与网页渲染区高度不一致造成底部灰条和搜索框裁切。
+  // 同时关闭窗口遮挡计算：该特性会在窗口被其他程序遮挡后停止渲染，
+  // 恢复时子视图（插件 WebContentsView）常常不再重绘，表现为插件区白屏且必须重启才能恢复。
   // 合并已有禁用项，保留外部传入的 Chromium 特性配置。
   const disabledFeatures = app.commandLine.getSwitchValue('disable-features')
+  const windowsDisabledFeatures = [
+    'EnableTransparentHwndEnlargement',
+    'CalculateNativeWinOcclusion'
+  ]
   app.commandLine.appendSwitch(
     'disable-features',
     disabledFeatures
-      ? `${disabledFeatures},EnableTransparentHwndEnlargement`
-      : 'EnableTransparentHwndEnlargement'
+      ? `${disabledFeatures},${windowsDisabledFeatures.join(',')}`
+      : windowsDisabledFeatures.join(',')
   )
 }
 

@@ -49,6 +49,20 @@ const PLUGIN_OUT_GRACE_MS = 200
 const PRELOAD_IDLE_UNLOAD_MS = 30 * 60 * 1000
 
 /**
+ * 插件页面绘制探测结果，用于判断复用视图是否停在未绘制状态。
+ */
+interface PluginViewPaintState {
+  /** 页面自认为的可见性状态 */
+  visibility: string
+  /** 主文档的加载阶段 */
+  readyState: string
+  /** 正文文本压缩后的长度 */
+  textLength: number
+  /** body 下直接子元素数量 */
+  elementCount: number
+}
+
+/**
  * 为插件视图注册外部链接拦截器
  * 同源 http/https 导航保留在插件内部，跨源链接使用系统默认浏览器打开，避免开发中插件热更新导致错误地在浏览器打开
  */
@@ -131,6 +145,9 @@ export interface PluginUpgradeRelaunchContext {
 
 export class PluginManager {
   // ==================== 插件配置/视图创建辅助方法 ====================
+
+  /** 已经因未绘制而重载过的视图，避免同一视图反复重载 */
+  private readonly paintRecoveredViews = new WeakSet<WebContentsView>()
 
   /**
    * 从数据库查询插件信息
@@ -699,6 +716,8 @@ export class PluginManager {
     this.sendPluginLoadedEvent(plugin.name, plugin.path)
     this.forceRepaintView(view)
     console.log('[Plugin] 已进入:', { requestId: request.id, pluginPath: plugin.path })
+    // 长时间隐藏后再复用的页面可能停在未绘制状态，进入后按探测结果逐级自救。
+    this.scheduleViewPaintRecovery(view, plugin, request)
   }
 
   /**
@@ -1530,6 +1549,157 @@ export class PluginManager {
     if (this.pluginView) {
       this.forceRepaintView(this.pluginView)
     }
+  }
+
+  /**
+   * 探测插件页面是否真的处于可见绘制状态。
+   * 宿主只用 dom-ready 判定就绪，长时间隐藏后复用的页面可能仍停在未绘制状态。
+   * @param view 待探测的插件视图
+   * @returns 探测结果，脚本无法执行时返回 null
+   */
+  private probeViewPaint(view: WebContentsView): Promise<PluginViewPaintState | null> {
+    if (view.webContents.isDestroyed()) return Promise.resolve(null)
+    const script = `(() => {
+      const body = document.body
+      const text = body ? (body.innerText || '').replace(/\\s+/g, '') : ''
+      return {
+        visibility: document.visibilityState,
+        readyState: document.readyState,
+        textLength: text.length,
+        elementCount: body ? body.childElementCount : 0
+      }
+    })()`
+    return view.webContents
+      .executeJavaScript(script, true)
+      .then((state: PluginViewPaintState) => state)
+      .catch((error) => {
+        console.warn('[Plugin] 插件页面绘制探测失败:', error)
+        return null
+      })
+  }
+
+  /**
+   * 判断探测结果是否属于需要自救的异常，只采信明确信号。
+   * @param state 绘制探测结果
+   * @returns 异常类型，正常时返回 null
+   */
+  private getViewPaintAnomaly(
+    state: PluginViewPaintState | null
+  ): 'hidden' | 'incomplete' | 'blank' | null {
+    if (!state) return null
+    if (state.visibility === 'hidden') return 'hidden'
+    if (state.readyState !== 'complete') return 'incomplete'
+    if (state.elementCount === 0 && state.textLength === 0) return 'blank'
+    return null
+  }
+
+  /**
+   * 把异常类型转换为日志可读的原因。
+   * @param anomaly 异常类型
+   * @returns 中文原因
+   */
+  private describeViewPaintAnomaly(anomaly: 'hidden' | 'incomplete' | 'blank'): string {
+    if (anomaly === 'hidden') return '页面自认为不可见'
+    if (anomaly === 'incomplete') return '主文档未完成加载'
+    return '页面无任何可见内容'
+  }
+
+  /**
+   * 用一次可见性与绘制抖动唤醒被节流或冻结的插件页面。
+   * @param view 待唤醒的插件视图
+   * @returns 无返回值
+   */
+  private nudgeViewPaint(view: WebContentsView): void {
+    if (view.webContents.isDestroyed()) return
+    view.webContents.invalidate()
+    // 页面被 Chromium 判为不可见时不会自行恢复渲染，这里补发一次可见性与布局变化。
+    void view.webContents
+      .executeJavaScript(
+        `(() => {
+          window.dispatchEvent(new Event('resize'))
+          document.dispatchEvent(new Event('visibilitychange'))
+          window.dispatchEvent(new Event('focus'))
+        })()`,
+        true
+      )
+      .catch(() => undefined)
+    this.forceRepaintView(view)
+  }
+
+  /**
+   * 按节拍对刚进入的插件视图做绘制自救，覆盖长时隐藏后复用出现白屏的情况。
+   * @param view 插件视图
+   * @param plugin 视图实例信息
+   * @param request 本次启动请求
+   * @param attempt 已经历的自救轮次
+   * @returns 无返回值
+   */
+  private scheduleViewPaintRecovery(
+    view: WebContentsView,
+    plugin: PluginViewInfo,
+    request: PluginLaunchRequest,
+    attempt: number = 0
+  ): void {
+    const timer = setTimeout(
+      () => {
+        if (view.webContents.isDestroyed() || this.pluginView !== view) return
+        void this.probeViewPaint(view).then((state) => {
+          if (view.webContents.isDestroyed() || this.pluginView !== view) return
+          const anomaly = this.getViewPaintAnomaly(state)
+          if (!anomaly) return
+          console.warn('[Plugin] 插件视图疑似未绘制:', {
+            pluginPath: plugin.path,
+            attempt,
+            reason: this.describeViewPaintAnomaly(anomaly),
+            state
+          })
+          if (attempt >= 2) {
+            // 内容为空可能本就是无界面插件，不能据此重载，只对明确的未绘制状态重载一次。
+            if (anomaly !== 'blank') this.reloadPluginViewForPaint(view, plugin, request)
+            return
+          }
+          this.nudgeViewPaint(view)
+          this.scheduleViewPaintRecovery(view, plugin, request, attempt + 1)
+        })
+      },
+      attempt === 0 ? 400 : 1500
+    )
+    if (typeof timer.unref === 'function') timer.unref()
+  }
+
+  /**
+   * 多次自救仍未绘制时重载一次页面，并在新文档就绪后重发进入事件。
+   * @param view 插件视图
+   * @param plugin 视图实例信息
+   * @param request 本次启动请求
+   * @returns 无返回值
+   */
+  private reloadPluginViewForPaint(
+    view: WebContentsView,
+    plugin: PluginViewInfo,
+    request: PluginLaunchRequest
+  ): void {
+    if (view.webContents.isDestroyed()) return
+    if (this.activeLaunch !== request || this.currentPluginPath !== plugin.path) return
+    if (this.paintRecoveredViews.has(view)) return
+    this.paintRecoveredViews.add(view)
+    console.warn('[Plugin] 插件视图多次自救仍未绘制，重载页面:', { pluginPath: plugin.path })
+
+    const onReady = (): void => {
+      if (view.webContents.isDestroyed() || this.pluginView !== view) return
+      if (this.currentPluginPath !== plugin.path) return
+      void this.getPluginMode(view.webContents, request.featureCode).then((mode) => {
+        if (view.webContents.isDestroyed() || this.pluginView !== view) return
+        if (this.currentPluginPath !== plugin.path) return
+        this.processPluginMode(plugin, request, mode)
+        this.sendPluginLoadedEvent(plugin.name, plugin.path)
+        this.forceRepaintView(view)
+        console.log('[Plugin] 插件视图重载后已重新进入:', { pluginPath: plugin.path })
+      })
+    }
+
+    view.webContents.once('dom-ready', onReady)
+    view.webContents.reload()
   }
 
   /**

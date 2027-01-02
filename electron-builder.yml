@@ -30,6 +30,7 @@ files:
   - '!scripts/**'
   - '!internal-plugins/**'
   - '!**/*.map'
+  - '!**/*.log'
   - '!**/node_modules/**/*.{d.ts,d.cts,d.mts}'
   - '!**/node_modules/openai/src/**'
   - '!**/node_modules/@mixmark-io/domino/.yarn/**'

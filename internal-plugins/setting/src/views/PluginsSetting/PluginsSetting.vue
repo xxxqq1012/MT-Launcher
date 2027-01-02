@@ -93,18 +93,12 @@ async function loadPreloadPlugins(): Promise<void> {
     // 顶层 ztools.dbGet 仅存在于主程序渲染进程，插件里调用会抛 TypeError。
     const raw = await window.ztools.internal.dbGet(PRELOAD_PLUGINS_KEY)
     if (raw === null || raw === undefined) {
-      // 首次使用（从未配置过）：默认勾选内置笔记插件；用户取消后写入空数组，不会被重复加回
-      const defaults = plugins.value.some((plugin) => plugin?.name === 'mindnote')
-        ? ['mindnote']
-        : []
-      preloadPluginNames.value = defaults
-      if (defaults.length > 0) {
-        await window.ztools.internal.dbPut(PRELOAD_PLUGINS_KEY, defaults)
-      }
+      // 首次使用（从未配置过）：3.2.66 起不再随包预置插件，默认不勾选任何预热项。
+      preloadPluginNames.value = []
       return
     }
     preloadPluginNames.value = normalizePreloadList(raw)
-  } catch (error) {
+  } catch {
     preloadPluginNames.value = []
   }
 }

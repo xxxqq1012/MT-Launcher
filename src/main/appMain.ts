@@ -188,11 +188,10 @@ app.whenReady().then(async () => {
   if (mainWindow && !isE2ETest) {
     try {
       let autoStartPlugins = api.dbGet('auto-start-plugin')
-      // 从未配置过时给出默认预热项：内置笔记插件，避免用户第一次打开时干等页面加载
+      // 3.2.66 起不再随包预置插件，默认不做任何预热；用户可在设置页自行勾选。
       if (autoStartPlugins === undefined || autoStartPlugins === null) {
-        autoStartPlugins = ['mindnote']
+        autoStartPlugins = []
         api.dbPut('auto-start-plugin', autoStartPlugins)
-        console.log('[Main] 初始化默认预热插件:', autoStartPlugins)
       }
       const disabledPlugins = pluginsAPI.getDisabledPluginSet()
       if (autoStartPlugins && Array.isArray(autoStartPlugins) && autoStartPlugins.length > 0) {

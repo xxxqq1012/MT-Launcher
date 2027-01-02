@@ -27,9 +27,13 @@ async function removeDeprecatedPrebundled(pluginsAPI: PluginsAPI): Promise<void>
         )
       ) {
         try {
-          const result = await pluginsAPI.deletePlugin(name, { deleteData: true })
+          // 随心记等带用户数据的插件下线时只移除插件，不清空其数据库文档。
+          const keepData = REMOVED_PREBUNDLED_KEEP_DATA.has(name.split(/[\\/]/).pop() || '')
+          const result = await pluginsAPI.deletePlugin(name, { deleteData: !keepData })
           if (result?.success) {
-            console.log(`[Prebundled] 已下线预置插件移除: ${name}`)
+            console.log(
+              `[Prebundled] 已下线预置插件移除: ${name}${keepData ? '（保留插件数据）' : ''}`
+            )
             removedCount++
           } else {
             console.warn(`[Prebundled] 下线预置插件移除失败: ${name}`, result?.error || '未知错误')
@@ -71,7 +75,20 @@ export function getPrebundledPluginsDir(): string {
  * 首次启动扫描时，若用户数据根仍存在同名登记/实体，走正式卸载链路
  * （删除登记记录、插件实体与插件数据），避免「已移除插件」残留。
  */
-const REMOVED_PREBUNDLED_FILES = ['zes93rdl-2.9.2-9e2e688f.asar', 'pinshot-0.1.0-36d7fc0e.asar']
+const REMOVED_PREBUNDLED_FILES = [
+  'zes93rdl-2.9.2-9e2e688f.asar',
+  'pinshot-0.1.0-36d7fc0e.asar',
+  // 3.2.66 起不再随包分发的自研预捆绑插件（目录实体）：随心记、热键雷达
+  'hotkey-radar',
+  'mindnote'
+]
+
+/**
+ * 下线时保留插件数据的已移除预置插件（按实体文件名）。
+ * 随心记的笔记索引与附件存放在宿主数据库，正文落盘于数据根目录的工作区；
+ * 用户日后若手动重新安装仍可继续使用，不能随自动卸载一并清空。
+ */
+const REMOVED_PREBUNDLED_KEEP_DATA = new Set(['mindnote'])
 
 /**
  * 读取预捆绑插件实体的 plugin.json。

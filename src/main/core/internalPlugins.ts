@@ -8,16 +8,17 @@ import path from 'path'
 export const BUNDLED_INTERNAL_PLUGIN_NAMES = ['setting', 'system', 'screen-ocr'] as const
 
 /**
- * 曾为随包内置、现已改为预捆绑分发的插件名称列表。
- * 升级时需从已安装注册表清理这些插件的旧内置登记，
- * 改由 adoptPrebundledPlugins 以预捆绑实体重新登记。
+ * 曾为随包内置、后改为预捆绑分发的插件名称列表。
+ * 3.2.66 起两者均已停止随包分发；此名单继续用于：
+ * 1) 升级时清理指向旧内置路径的登记（实体由 prebundledPlugins 的下线清理移除）；
+ * 2) 用户若手动重新安装同名插件，仍保留 internal 高级 API 特权（如热键占用探测）。
  */
 export const RETIRED_BUNDLED_PLUGIN_NAMES = ['hotkey-radar', 'mindnote'] as const
 
 /**
  * 内部 API 特权插件名称列表
  * 这些插件允许调用 window.ztools.internal，但不一定是随包内置插件。
- * 退役内置（现为预捆绑）插件保留特权，避免自身功能（如热键占用探测）失效。
+ * 退役内置插件保留特权，避免自身功能（如热键占用探测）失效。
  */
 export const INTERNAL_API_PLUGIN_NAMES = [
   ...BUNDLED_INTERNAL_PLUGIN_NAMES,

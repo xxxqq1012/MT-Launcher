@@ -293,7 +293,7 @@ module.exports = async function (context) {
   // 复制内置插件
   console.log('\n开始复制内置插件...')
   const internalPluginsDir = path.resolve(__dirname, '../internal-plugins')
-  const pluginNames = ['setting', 'system', 'screen-ocr'] // 内置插件列表（hotkey-radar/mindnote 已改预捆绑随 dist-plugins 分发）
+  const pluginNames = ['setting', 'system', 'screen-ocr'] // 内置插件列表（hotkey-radar/mindnote 已于 3.2.66 停止随包分发）
 
   try {
     let resourcesPath = ''
